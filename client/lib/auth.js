@@ -20,32 +20,54 @@ export function signIn() {
   });
 }
 
-// Email and password accounts. Supabase's error text is shown to the person as is.
+/* Passwords and emailed codes are checked through the SELAE server (server/signInLimits.js), which allows
+   5 wrong tries per email before locking it for 15 minutes, and a code for 10 minutes after it was sent.
+   The server answers with the session, which is handed to Supabase here. A failed try's error carries
+   attemptsLeft, locked and lockedUntil, unconfirmed, or expired. */
+export const CODE_MINUTES = 10;
+async function server(path, body) {
+  let res;
+  try {
+    res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  } catch { throw new Error("Can't reach the SELAE server. Check your connection and try again."); }
+  let data = {};
+  try { data = await res.json(); } catch { /* empty body */ }
+  if (!res.ok) {
+    const { error, ...extra } = data || {};
+    throw Object.assign(new Error(error || `Request failed (${res.status}).`), extra, { status: res.status });
+  }
+  return data;
+}
+async function startSession({ session }) {
+  const { error } = await supabase.auth.setSession(session);
+  if (error) throw new Error(error.message);
+}
+
+// When a code was just emailed: the server starts its 10 minutes. Returns when it expires (milliseconds).
+async function codeSent(email, type) {
+  try { return Date.parse((await server("/api/auth/code-sent", { email, type })).expiresAt); }
+  catch { return Date.now() + CODE_MINUTES * 60_000; }
+}
+
+// Email and password accounts
 export async function passwordSignIn(email, password) {
   if (!supabase) throw new Error("Sign-in isn't set up on this server.");
-  const { error } = await supabase.auth.signInWithPassword({ email, password });
-  if (error) {
-    if (error.code === "email_not_confirmed" || /not confirmed/i.test(error.message)) {
-      const e = new Error("Confirm your email first. We sent you a code.");
-      e.unconfirmed = true;
-      throw e;
-    }
-    throw new Error(error.message === "Invalid login credentials" ? "Wrong email or password." : error.message);
-  }
+  await startSession(await server("/api/auth/password", { email, password }));
 }
 
 // The code from the "Confirm signup" email. Signs the person in when it matches.
 export async function verifyEmailCode(email, code) {
-  const { error } = await supabase.auth.verifyOtp({ email, token: code, type: "email" });
-  if (error) throw new Error(/expired|invalid/i.test(error.message) ? "That code is wrong or has expired. Check the latest email, or send a new code." : error.message);
+  await startSession(await server("/api/auth/verify-code", { email, code, type: "email" }));
 }
 
 // Forgot password: Supabase emails a code ("Reset Password" template needs {{ .Token }}).
 // It answers the same whether or not the email has an account, so nobody can probe for accounts.
+// Returns when the code expires (milliseconds).
 export async function sendPasswordResetCode(email) {
   if (!supabase) throw new Error("Sign-in isn't set up on this server.");
   const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: window.location.origin + window.location.pathname });
   if (error) throw new Error(error.message);
+  return codeSent(email, "recovery");
 }
 
 // Signed in by a password-reset code (or the email's link): the app asks for a new password before anything else.
@@ -74,19 +96,18 @@ function forgetResetAfterGoogle(session) {
 // A correct code signs the person in; the new password is chosen on the next page
 export async function verifyResetCode(email, code) {
   passwordReset.set();
-  const { error } = await supabase.auth.verifyOtp({ email, token: code, type: "recovery" });
-  if (error) {
-    passwordReset.clear();
-    throw new Error(/expired|invalid/i.test(error.message) ? "That code is wrong or has expired. Check the latest email, or send a new code." : error.message);
-  }
+  try { await startSession(await server("/api/auth/verify-code", { email, code, type: "recovery" })); }
+  catch (err) { passwordReset.clear(); throw err; }
 }
 
+// Returns when the new code expires (milliseconds)
 export async function resendEmailCode(email) {
   const { error } = await supabase.auth.resend({ type: "signup", email });
   if (error) throw new Error(error.message);
+  return codeSent(email, "email");
 }
 
-// Returns true when the account still needs its email confirmed before signing in
+// Returns when the emailed code expires (milliseconds), or 0 when the account is ready without one
 export async function passwordSignUp(email, password) {
   if (!supabase) throw new Error("Sign-in isn't set up on this server.");
   const { data, error } = await supabase.auth.signUp({ email, password });
@@ -98,7 +119,7 @@ export async function passwordSignUp(email, password) {
     e.exists = true;
     throw e;
   }
-  return !data.session;
+  return data.session ? 0 : codeSent(email, "email");
 }
 
 export async function signOut() {

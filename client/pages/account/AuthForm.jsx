@@ -24,15 +24,34 @@ export function AuthForm() {
   const [notice, setNotice] = useState("");
   const [code, setCode] = useState(EMPTY_CODE);
   const [wait, setWait] = useState(0);
+  // When the emailed code stops working, and until when this email is locked after too many wrong tries (ms)
+  const [expiresAt, setExpiresAt] = useState(0);
+  const [lock, setLock] = useState({ until: 0, email: "" });
+  const [now, setNow] = useState(() => Date.now());
   const checking = useRef(false);
   const [showPw, setShowPw] = useState(false);
   const [f, setF] = useState(EMPTY_STUDENT);
   const set = (k) => (e) => setF((x) => ({ ...x, [k]: e.target.value }));
   const creating = mode === "signup";
   // A code was just sent whenever this switches to "verify" or "reset"
-  const switchTo = (m) => {
+  const switchTo = (m, expires = 0) => {
     setMode(m); setError(""); setNotice(""); setCode(EMPTY_CODE());
     setWait(m === "verify" || m === "reset" ? RESEND_WAIT : 0);
+    setExpiresAt(expires);
+  };
+  // A clock for the countdowns: the code's expiry and the lock
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const locked = lock.until > now && lock.email === email.trim().toLowerCase();
+  const lockLeft = locked ? clockText(Math.ceil((lock.until - now) / 1000)) : "";
+  const expired = expiresAt > 0 && now >= expiresAt;
+  // A failed sign-in or code: the message (with the tries left), and the lock or expiry it reports
+  const failed = (err) => {
+    setError(err.message);
+    if (err.locked && err.lockedUntil) setLock({ until: Date.parse(err.lockedUntil), email: email.trim().toLowerCase() });
+    if (err.expired) setExpiresAt(Date.now() - 1);
   };
 
   // Signed in: back to the event they were registering for, or Discover. A student with an unfinished
@@ -73,17 +92,20 @@ export function AuthForm() {
       }
       // On success the session changes and this page shows the profile
       if (!creating) { await passwordSignIn(email.trim(), password); afterSignIn(); }
-      else if (await passwordSignUp(email.trim(), password)) switchTo("verify");
+      else {
+        const expires = await passwordSignUp(email.trim(), password);
+        if (expires) switchTo("verify", expires);
+      }
     } catch (err) {
       if (err.unconfirmed) {
         switchTo("verify");
-        try { await resendEmailCode(email.trim()); } catch { /* the earlier code may still work */ }
+        try { setExpiresAt(await resendEmailCode(email.trim())); } catch { /* the earlier code may still work */ }
       } else if (err.exists) {
         // Keep the email, move to Sign in, and drop the details typed for a new account
         pendingStudent.clear();
         switchTo("signin");
         setError(err.message);
-      } else setError(err.message);
+      } else failed(err);
     }
     setBusy(false);
   };
@@ -99,7 +121,7 @@ export function AuthForm() {
     setBusy(true);
     // On success the session changes and this page shows the profile
     try { await verifyEmailCode(email.trim(), value); afterSignIn(); }
-    catch (err) { setError(err.message); setCode(EMPTY_CODE()); }
+    catch (err) { failed(err); setCode(EMPTY_CODE()); }
     checking.current = false;
     setBusy(false);
   };
@@ -108,7 +130,7 @@ export function AuthForm() {
     if (wait > 0) return;
     setError(""); setNotice("");
     try {
-      await resendEmailCode(email.trim());
+      setExpiresAt(await resendEmailCode(email.trim()));
       setNotice("New code sent.");
       setCode(EMPTY_CODE());
       setWait(RESEND_WAIT);
@@ -121,7 +143,7 @@ export function AuthForm() {
     setError(""); setNotice("");
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) { setError("Enter a valid email address."); return; }
     setBusy(true);
-    try { await sendPasswordResetCode(email.trim()); switchTo("reset"); }
+    try { switchTo("reset", await sendPasswordResetCode(email.trim())); }
     catch (err) { setError(err.message); }
     setBusy(false);
   };
@@ -136,7 +158,7 @@ export function AuthForm() {
     checking.current = true;
     setBusy(true);
     try { await verifyResetCode(email.trim(), value); }
-    catch (err) { setError(err.message); setCode(EMPTY_CODE()); }
+    catch (err) { failed(err); setCode(EMPTY_CODE()); }
     checking.current = false;
     setBusy(false);
   };
@@ -145,7 +167,7 @@ export function AuthForm() {
     if (wait > 0) return;
     setError(""); setNotice("");
     try {
-      await sendPasswordResetCode(email.trim());
+      setExpiresAt(await sendPasswordResetCode(email.trim()));
       setNotice("New code sent.");
       setCode(EMPTY_CODE());
       setWait(RESEND_WAIT);
@@ -187,11 +209,12 @@ export function AuthForm() {
               Enter it below, then you'll choose a new password. If you don't see the email, check your spam folder.
             </p>
           </div>
-          <CodeBoxes value={code} onChange={setCode} onComplete={(digits) => checkReset(null, digits)} disabled={busy} invalid={Boolean(error)} />
+          <CodeBoxes value={code} onChange={setCode} onComplete={(digits) => checkReset(null, digits)} disabled={busy || locked || expired} invalid={Boolean(error)} />
+          <CodeTimer expiresAt={expiresAt} now={now} />
           {error && <ErrorBox message={error} />}
           {notice && <p className="text-sm" style={{ color: "var(--ok)", fontWeight: 600, textAlign: "center" }}>{notice}</p>}
-          <button className="btn btn-primary" type="submit" disabled={busy || code.some((d) => !d)} style={{ padding: ".75rem 1rem" }}>
-            {busy ? "Checking…" : "Continue"}
+          <button className="btn btn-primary" type="submit" disabled={busy || locked || expired || code.some((d) => !d)} style={{ padding: ".75rem 1rem" }}>
+            {busy ? "Checking…" : locked ? `Locked · ${lockLeft}` : "Continue"}
           </button>
           <CodeLinks wait={wait} onResend={resendReset} backLabel="Back to sign in" onBack={() => switchTo("signin")} />
         </form>
@@ -211,11 +234,12 @@ export function AuthForm() {
               Enter it below to confirm it's yours. If you don't see it, check your spam folder.
             </p>
           </div>
-          <CodeBoxes value={code} onChange={setCode} onComplete={(digits) => verify(null, digits)} disabled={busy} invalid={Boolean(error)} />
+          <CodeBoxes value={code} onChange={setCode} onComplete={(digits) => verify(null, digits)} disabled={busy || locked || expired} invalid={Boolean(error)} />
+          <CodeTimer expiresAt={expiresAt} now={now} />
           {error && <ErrorBox message={error} />}
           {notice && <p className="text-sm" style={{ color: "var(--ok)", fontWeight: 600, textAlign: "center" }}>{notice}</p>}
-          <button className="btn btn-primary" type="submit" disabled={busy || code.some((d) => !d)} style={{ padding: ".75rem 1rem" }}>
-            {busy ? "Checking…" : "Confirm email"}
+          <button className="btn btn-primary" type="submit" disabled={busy || locked || expired || code.some((d) => !d)} style={{ padding: ".75rem 1rem" }}>
+            {busy ? "Checking…" : locked ? `Locked · ${lockLeft}` : "Confirm email"}
           </button>
           <CodeLinks wait={wait} onResend={resend} backLabel="Use a different email" onBack={() => switchTo("signup")} />
         </form>
@@ -268,8 +292,8 @@ export function AuthForm() {
         </label>
         {error && <ErrorBox message={error} />}
         {notice && <p className="text-sm" style={{ color: "var(--ok)", fontWeight: 600 }}>{notice}</p>}
-        <button className="btn btn-primary" type="submit" disabled={busy} style={{ padding: ".75rem 1rem" }}>
-          {busy ? "Please wait…" : creating ? "Create account" : "Sign in"}
+        <button className="btn btn-primary" type="submit" disabled={busy || (locked && !creating)} style={{ padding: ".75rem 1rem" }}>
+          {busy ? "Please wait…" : creating ? "Create account" : locked ? `Locked · try again in ${lockLeft}` : "Sign in"}
         </button>
       </form>
 
@@ -303,9 +327,26 @@ function AuthCard({ wide, children }) {
   );
 }
 
+const clockText = (seconds) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+
+// How long the emailed code still works (10 minutes from when it was sent), or that it has expired
+function CodeTimer({ expiresAt, now }) {
+  if (!expiresAt) return null;
+  const left = Math.ceil((expiresAt - now) / 1000);
+  return left > 0 ? (
+    <p className="text-sm muted" style={{ textAlign: "center", marginTop: -6 }}>
+      Code expires in <strong className="mono" style={{ color: left <= 60 ? "var(--bad)" : "var(--text)" }}>{clockText(left)}</strong>
+    </p>
+  ) : (
+    <p className="text-sm" role="status" style={{ textAlign: "center", marginTop: -6, color: "var(--bad)", fontWeight: 600 }}>
+      This code has expired. Send a new code below.
+    </p>
+  );
+}
+
 // Under a code: send another (after a countdown) and a way back, styled as links so they don't read as plain text
 function CodeLinks({ wait, onResend, backLabel, onBack }) {
-  const left = `${Math.floor(wait / 60)}:${String(wait % 60).padStart(2, "0")}`;
+  const left = clockText(wait);
   return (
     <div className="flex flex-col items-center gap-3 text-sm" style={{ borderTop: "1px solid var(--line)", paddingTop: 14, textAlign: "center" }}>
       <p className="muted">

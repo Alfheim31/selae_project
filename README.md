@@ -99,6 +99,10 @@ event.
 ## Who can manage what
 
 Sign-in uses Supabase Auth (email and password with an emailed code, or Google).
+Passwords and emailed codes are checked through the SELAE server (`server/signInLimits.js`):
+after 5 wrong tries an email is locked for 15 minutes, and a code works for 10 minutes after
+it was sent. Set Supabase's **Authentication → Email → Email OTP Expiration** to 600 seconds to
+match.
 
 - **Superadmin** (the Gmail addresses in `SELAE_SUPERADMINS`, signed in with Google):
   adds, edits, and disables organizations.

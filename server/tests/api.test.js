@@ -7,6 +7,7 @@ import { Readable } from "node:stream";
 import { openStore } from "../storage/store.js";
 import { unmappedFields } from "../storage/columns.js";
 import { CHECKOUT_AFTER_MS, createApi } from "../api.js";
+import { createSignInLimits } from "../signInLimits.js";
 
 /* Check-in rules, through the real routes */
 
@@ -36,7 +37,7 @@ const fakeVerify = async (token) => {
 };
 
 // The older tests run as the venue laptop; pass { venueLaptop: false } for the normal setup
-function setup(t, { venueLaptop = true } = {}) {
+function setup(t, { venueLaptop = true, signInLimits } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "selae-api-"));
   const store = openStore(path.join(dir, "data.json"));
   t.after(() => {
@@ -52,7 +53,8 @@ function setup(t, { venueLaptop = true } = {}) {
     async release(x) { sent.push({ kind: "release", ...x }); },
     async setPassword(userId, password) { sent.push({ kind: "password", userId, password }); },
   };
-  const handle = createApi(store, { verify: fakeVerify, superadmins: "Boss@gmail.com", venueLaptop, orgAccounts });
+  const handle = createApi(store, { verify: fakeVerify, superadmins: "Boss@gmail.com", venueLaptop, orgAccounts,
+    signInLimits: signInLimits || createSignInLimits({ call: null }) });
   // Events in the tests belong to this org, whose account is host@gmail.com
   store.mutate((d) => { d.orgs = [{ id: "test-org", name: "Test Org", email: "host@gmail.com" }]; });
   const call = async (method, url, body, { from = PHONE, headers = {} } = {}) => {
@@ -833,4 +835,22 @@ test("an org invites a student as officer with a position, or as a member who ca
   assert.equal((await call("POST", "/api/events", fields, as("ben@gmail.com"))).status, 403);
   assert.equal((await call("POST", "/api/events", fields, as("ana@gmail.com"))).status, 200);
   assert.equal((await call("GET", "/api/admin/orgs", null, as("boss@gmail.com"))).json.orgs[0].officers, 1);
+});
+
+test("signing in with a password says how many tries are left, then locks", async (t) => {
+  const call401 = async () => ({ status: 400, json: { error_code: "invalid_credentials", msg: "Invalid login credentials" } });
+  const { call } = setup(t, { signInLimits: createSignInLimits({ call: call401 }) });
+  const first = await call("POST", "/api/auth/password", { email: "ana@gmail.com", password: "wrong" });
+  assert.equal(first.status, 400);
+  assert.equal(first.json.attemptsLeft, 4);
+  assert.match(first.json.error, /4 attempts left/);
+  for (let i = 0; i < 3; i++) await call("POST", "/api/auth/password", { email: "ana@gmail.com", password: "wrong" });
+  const fifth = await call("POST", "/api/auth/password", { email: "ana@gmail.com", password: "wrong" });
+  assert.equal(fifth.status, 429);
+  assert.equal(fifth.json.locked, true);
+  assert.ok(Date.parse(fifth.json.lockedUntil) > Date.now());
+  // A code: when it was sent, then checked
+  const sent = await call("POST", "/api/auth/code-sent", { email: "ana@gmail.com", type: "email" });
+  assert.equal(sent.json.minutes, 10);
+  assert.equal((await call("POST", "/api/auth/code-sent", { email: "ana@gmail.com", type: "magic" })).status, 400);
 });

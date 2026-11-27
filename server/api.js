@@ -6,6 +6,7 @@ import { ensureModel, rank, priorWeight, learn, pretty, digitsOf, topConfusions,
 import { trainTurnout, predictEvent, forecastNow, DEFAULT_RISK } from "./intelligence/forecast.js";
 import { createAuth, emailList, SignInUnavailable, supabaseVerifier } from "./auth.js";
 import { supabaseOrgAccounts } from "./orgAccounts.js";
+import { createSignInLimits, SignInError } from "./signInLimits.js";
 
 /* Logical layer */
 
@@ -540,7 +541,7 @@ function historyKey(data, now) {
 // venueLaptop: an offline venue laptop (SELAE_VENUE_LAPTOP=1) manages every event from localhost
 // orgAccounts: makes the org's sign-in account and emails its temporary password (see orgAccounts.js)
 export function createApi(store, { verify = supabaseVerifier(), superadmins = process.env.SELAE_SUPERADMINS,
-  venueLaptop = process.env.SELAE_VENUE_LAPTOP === "1", orgAccounts = supabaseOrgAccounts() } = {}) {
+  venueLaptop = process.env.SELAE_VENUE_LAPTOP === "1", orgAccounts = supabaseOrgAccounts(), signInLimits = createSignInLimits() } = {}) {
   const userFor = createAuth(verify);
   const admins = emailList(superadmins);
   let turnout = null, turnoutKey = "";
@@ -663,6 +664,20 @@ export function createApi(store, { verify = supabaseVerifier(), superadmins = pr
       const id = `${m[1]}-${m[2]}`;
       const taken = Object.values(store.data.profiles || {}).some((p) => p.studentId === id && (!req.user || p.userId !== req.user.id));
       return { available: !taken };
+    }],
+
+    /* ---------- signing in with a password or an emailed code, at most 5 wrong tries (signInLimits.js) ---------- */
+    ["POST", /^\/api\/auth\/password$/, async (req) => {
+      const b = await readBody(req);
+      return signInLimits.password(b.email, typeof b.password === "string" ? b.password : "");
+    }],
+    ["POST", /^\/api\/auth\/code-sent$/, async (req) => {
+      const b = await readBody(req);
+      return signInLimits.codeSent(b.email, b.type);
+    }],
+    ["POST", /^\/api\/auth\/verify-code$/, async (req) => {
+      const b = await readBody(req);
+      return signInLimits.verifyCode(b.email, b.code, b.type);
     }],
 
     ["GET", /^\/api\/me$/, (req) => {
@@ -1187,6 +1202,7 @@ export function createApi(store, { verify = supabaseVerifier(), superadmins = pr
       send(404, { error: "Not found." });
     } catch (e) {
       if (e instanceof HttpError) send(e.status, { error: e.message });
+      else if (e instanceof SignInError) send(e.status, { error: e.message, ...e.extra });
       else if (e instanceof SignInUnavailable) send(503, { error: e.message });
       else { console.error(e); send(500, { error: "Something went wrong on the server." }); }
     }
